@@ -23,6 +23,7 @@ function resize(): void {
   seedSnow();
   seedParticles();
   seedPens();
+  orns.length = 0;
   makeVignette();
 }
 
@@ -30,6 +31,7 @@ function resize(): void {
 
 const bands = { low: 0, mid: 0, high: 0, level: 0 };
 let swell = 0; // slow bass swell: fast attack, long release
+let quiet = 1; // eases toward lifeless as ornaments pile up
 let analyser: AnalyserNode | null = null;
 let freqData = new Uint8Array(0);
 
@@ -87,6 +89,182 @@ function sampleAudio(t: number, dt: number): void {
   bands.high = approach(bands.high, high, 16, 4, dt);
   bands.level = approach(bands.level, (low + mid + high) / 3, 8, 2.5, dt);
   swell = approach(swell, low, 10, 0.9, dt);
+  // The more ornaments dropped, the quieter and darker the ocean gets;
+  // ease slowly toward the target so it ramps, and to nothing at all.
+  const target = Math.max(0, 1 - orns.length * 0.02);
+  quiet += (target - quiet) * Math.min(1, dt * 0.05);
+  bands.low *= quiet;
+  bands.mid *= quiet;
+  bands.high *= quiet;
+  bands.level *= quiet;
+  swell *= quiet;
+}
+
+// ---------------------------------------------------------------- ornaments
+
+type OrnKind = 0 | 1 | 2 | 3; // ball, star, tree, gift
+
+interface Orn {
+  kind: OrnKind;
+  x: number;
+  y: number;
+  r: number;
+  rot: number;
+  vrot: number;
+  vx: number;
+  vy: number;
+  sway: number;
+  landed: boolean;
+  rest: number;
+}
+
+// Collision radii per kind, so trees and gifts do not interpenetrate.
+const ORN_CR = [1, 1, 1.25, 1.15];
+
+const orns: Orn[] = [];
+
+function dropOrnament(x: number): void {
+  const r = 6 + Math.random() * 8;
+  orns.push({
+    kind: Math.floor(Math.random() * 4) as OrnKind,
+    x,
+    y: -r * 2,
+    r,
+    rot: Math.random() * Math.PI * 2,
+    vrot: (Math.random() - 0.5) * 0.8,
+    vx: (Math.random() - 0.5) * 30,
+    vy: 25 + Math.random() * 25,
+    sway: Math.random() * Math.PI * 2,
+    landed: false,
+    rest: 0,
+  });
+}
+
+function updateOrns(t: number, dt: number): void {
+  for (const o of orns) {
+    if (o.landed) continue;
+    o.vy = Math.min(o.vy + 60 * dt, 60);
+    // Minor random horizontal wander while sinking.
+    o.vx += Math.sin(t * 1.7 + o.sway) * 14 * dt;
+    o.vx *= 0.99;
+    o.x += o.vx * dt;
+    o.y += o.vy * dt;
+    o.rot += o.vrot * dt;
+
+    let contact = false;
+    if (o.y > H - o.r) {
+      o.y = H - o.r;
+      o.vy *= 0.5;
+      o.vx *= 0.9;
+      contact = true;
+    }
+    // Circle collision against the settled pile: roll off, stack on top.
+    const ocr = o.r * ORN_CR[o.kind]!;
+    for (const s of orns) {
+      if (s === o || !s.landed) continue;
+      const dx = o.x - s.x;
+      const dy = o.y - s.y;
+      const rr = ocr + s.r * ORN_CR[s.kind]!;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < rr * rr && d2 > 0.0001) {
+        const d = Math.sqrt(d2);
+        const nx = dx / d;
+        const ny = dy / d;
+        o.x = s.x + nx * rr;
+        o.y = s.y + ny * rr;
+        const vn = o.vx * nx + o.vy * ny;
+        if (vn < 0) {
+          o.vx -= nx * vn;
+          o.vy -= ny * vn;
+          // Nudge to whichever side it landed on, so mounds spread
+          // instead of stacking into towers.
+          o.vx += (o.x >= s.x ? 1 : -1) * 7;
+        }
+        // Friction: kill tangential slide so ornaments stay where they land.
+        o.vx *= 0.6;
+        o.vy *= 0.8;
+        contact = true;
+      }
+    }
+    o.rest = contact ? o.rest + dt : 0;
+    if (contact && o.rest > 0.25 && Math.hypot(o.vx, o.vy) < 12) {
+      o.landed = true;
+      o.vx = 0;
+      o.vy = 0;
+    }
+  }
+}
+
+function starPath(x: number, y: number, r: number): void {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rr = i % 2 === 0 ? r : r * 0.45;
+    const a = (i / 10) * Math.PI * 2 - Math.PI / 2;
+    const sx = x + Math.cos(a) * rr;
+    const sy = y + Math.sin(a) * rr;
+    if (i === 0) ctx.moveTo(sx, sy);
+    else ctx.lineTo(sx, sy);
+  }
+  ctx.closePath();
+}
+
+function drawOrns(t: number): void {
+  for (const o of orns) {
+    const x = o.x;
+    const y = o.y;
+    // Faint glow so they read in the dark.
+    ctx.globalCompositeOperation = 'lighter';
+    glow(SPRITES[ORN_GLOW[o.kind]!]!, x, y, o.r * 1.8, 0.25);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(o.landed ? o.rot * 0.2 : o.rot);
+    if (o.kind === 0) {
+      ctx.beginPath();
+      ctx.arc(0, 0, o.r, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(200,55,70,0.9)';
+      ctx.fill();
+      ctx.fillStyle = 'rgba(230,200,110,0.8)';
+      ctx.fillRect(-o.r * 0.25, -o.r - 3, o.r * 0.5, 4);
+      ctx.fillStyle = 'rgba(255,235,190,0.7)';
+      ctx.beginPath();
+      ctx.arc(-o.r * 0.3, -o.r * 0.3, o.r * 0.22, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (o.kind === 1) {
+      starPath(0, 0, o.r * 1.2);
+      ctx.fillStyle = 'rgba(255,190,80,0.75)';
+      ctx.fill();
+    } else if (o.kind === 2) {
+      ctx.fillStyle = 'rgba(45,130,85,0.9)';
+      for (let k = 0; k < 3; k++) {
+        const w = o.r * (1.4 - k * 0.35);
+        const yy = o.r * (0.6 - k * 0.7);
+        ctx.beginPath();
+        ctx.moveTo(-w, yy + o.r * 0.5);
+        ctx.lineTo(w, yy + o.r * 0.5);
+        ctx.lineTo(0, yy - o.r * 0.6);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.fillStyle = 'rgba(255,225,130,0.8)';
+      ctx.beginPath();
+      ctx.arc(0, -o.r * 1.1, o.r * 0.18, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = 'rgba(180,50,65,0.9)';
+      ctx.fillRect(-o.r, -o.r * 0.8, o.r * 2, o.r * 1.6);
+      ctx.strokeStyle = 'rgba(255,220,120,0.7)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, -o.r * 0.8);
+      ctx.lineTo(0, o.r * 0.8);
+      ctx.moveTo(-o.r, 0);
+      ctx.lineTo(o.r, 0);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
 }
 
 // ---------------------------------------------------------------- glow sprites
@@ -107,7 +285,14 @@ function makeSprite(r: number, g: number, b: number): HTMLCanvasElement {
 }
 
 // Teal, cyan-blue, rare pink, rare amber.
-const SPRITES = [makeSprite(120, 255, 220), makeSprite(90, 190, 255), makeSprite(255, 120, 200), makeSprite(255, 200, 110)];
+const SPRITES = [
+  makeSprite(120, 255, 220), // teal
+  makeSprite(96, 170, 255), // blue
+  makeSprite(255, 116, 196), // pink
+  makeSprite(255, 196, 96), // amber
+  makeSprite(120, 255, 150), // green
+];
+const ORN_GLOW = [2, 3, 4, 3]; // ball, star, tree, gift
 
 function glow(img: HTMLCanvasElement, x: number, y: number, r: number, a: number): void {
   if (a <= 0.01 || r <= 0) return;
@@ -158,7 +343,7 @@ function seedParticles(): void {
 }
 
 function drawParticles(t: number, dt: number, stir: number): void {
-  const glow = 0.2 + bands.level * 0.95 + swell * 0.7;
+  const glow = 0.2 * quiet + bands.level * 0.95 + swell * 0.7;
   const sparkle = bands.high * 0.05;
   for (let i = 0; i < pcount; i++) {
     let x = (px[i] ?? 0) + (pvx[i] ?? 0) * dt;
@@ -229,7 +414,7 @@ canvas.addEventListener('pointermove', (e) => {
 canvas.addEventListener('pointerdown', (e) => {
   pointer.x = e.clientX;
   pointer.y = e.clientY;
-  addBurst(e.clientX, e.clientY);
+  dropOrnament(e.clientX);
   // Kick the swarm outward from the tap.
   for (let i = 0; i < pcount; i++) {
     const dx = px[i]! - e.clientX;
@@ -379,7 +564,7 @@ function drawJellies(t: number, dt: number): void {
       continue;
     }
     j.age += dt;
-    j.fade = Math.min(1, j.fade + dt / 3);
+    j.fade += Math.max(-dt / 3, Math.min(dt / 3, quiet - j.fade));
     j.phase += dt * (0.7 + bands.mid * 2.6);
     j.y -= dt * (4 + bands.mid * 10);
     j.x += Math.sin(t * 0.13 + j.phase) * 3 * dt;
@@ -471,7 +656,7 @@ function drawSiphonophore(t: number, dt: number): void {
     cy += Math.sin(a) * segLen;
     // A wave of flashes runs along the chain, faster with the mids.
     const w = Math.max(0, Math.sin(i * 0.5 - t * (1.5 + 3 * bands.mid)));
-    const b = 0.15 + 0.85 * w * w * w * (0.45 + 0.7 * bands.level + 0.5 * swell);
+    const b = (0.15 + 0.85 * w * w * w * (0.45 + 0.7 * bands.level + 0.5 * swell)) * quiet;
     glow(SPRITES[0]!, cx, cy, 2.5 + 3.5 * b, b * 0.8);
   }
   ctx.globalCompositeOperation = 'source-over';
@@ -497,6 +682,7 @@ function drawComb(t: number, dt: number): void {
   }
 
   ctx.save();
+  ctx.globalAlpha = quiet;
   ctx.translate(comb.x, comb.y);
   ctx.rotate(Math.sin(t * 0.3) * 0.3);
   // Dark, transparent body.
@@ -542,7 +728,10 @@ function drawAtolla(t: number, dt: number): void {
     atolla.y = H * 0.55;
     atolla.seeded = true;
   }
+  if (quiet <= 0.02) return;
   atolla.y -= dt * (2 + 3 * bands.mid);
+  ctx.save();
+  ctx.globalAlpha = quiet;
   atolla.x += Math.sin(t * 0.09 + 2) * 3 * dt;
   if (atolla.y < -60) {
     atolla.y = H + 50;
@@ -578,9 +767,10 @@ function drawAtolla(t: number, dt: number): void {
   );
   ctx.strokeStyle = 'rgba(200,80,110,0.18)';
   ctx.stroke();
+  ctx.restore();
 
   if (atolla.alarm >= 0) {
-    const env = Math.sin(Math.PI * (atolla.alarm / 3.5));
+    const env = Math.sin(Math.PI * (atolla.alarm / 3.5)) * quiet;
     const elapsed = 3.5 - atolla.alarm;
     ctx.globalCompositeOperation = 'lighter';
     // Bell glows pink from within...
@@ -659,7 +849,7 @@ function drawSchool(t: number, dt: number): void {
     const y = school.y + Math.sin(a) * r * 0.6;
     // A flash wave runs through the school.
     const w = Math.max(0, Math.sin(i * 0.3 - t * 3));
-    const b = 0.15 + 0.85 * w * w * (0.4 + 0.7 * bands.level + 0.5 * swell);
+    const b = (0.15 + 0.85 * w * w * (0.4 + 0.7 * bands.level + 0.5 * swell)) * quiet;
     glow(SPRITES[1]!, x, y, 1.5 + 2.2 * b, b * 0.9);
   }
   ctx.globalCompositeOperation = 'source-over';
@@ -702,8 +892,10 @@ function updateFrill(dt: number): void {
 }
 
 function drawFrill(t: number): void {
-  if (!frill.active) return;
+  if (!frill.active || quiet <= 0.02) return;
   const seg = Math.min(W, H) * 0.035;
+  ctx.save();
+  ctx.globalAlpha = quiet;
   // Tapering body of overlapping discs, undulating toward the tail.
   ctx.fillStyle = 'rgba(4,11,17,0.9)';
   for (let i = FRILL - 1; i >= 0; i--) {
@@ -728,6 +920,7 @@ function drawFrill(t: number): void {
   ctx.arc(hx + frill.dir * seg * 0.2, hy - seg * 0.15, seg * 0.08, 0, Math.PI * 2);
   ctx.fillStyle = 'rgba(150,220,230,0.3)';
   ctx.fill();
+  ctx.restore();
 }
 
 // ---------------------------------------------------------------- anglerfish
@@ -775,6 +968,8 @@ function updateAnglers(dt: number): void {
 
 function drawAngler(a: Angler, t: number, alpha: number, parasite = false): void {
   if (!a.active) return;
+  alpha *= quiet; // creatures fade as the ocean goes quiet
+  if (alpha <= 0.02) return;
   const s = a.s;
   const x = a.x;
   const y = a.y + Math.sin(t * 0.5 + a.next) * s * 0.1;
@@ -885,7 +1080,7 @@ function drawEyes(t: number, dt: number): void {
   }
   const env = Math.sin((Math.PI * eyes.life) / life);
   const blink = Math.sin(t * 11) > 0.92 ? 0.1 : 1;
-  const a = env * blink * (0.35 + bands.level * 0.5);
+  const a = env * blink * (0.35 + bands.level * 0.5) * quiet;
   if (a <= 0.01) return;
   ctx.globalCompositeOperation = 'lighter';
   ctx.globalAlpha = a;
@@ -962,7 +1157,7 @@ function seedPens(): void {
 }
 
 function drawPens(t: number): void {
-  const lit = 0.08 + 0.2 * bands.level;
+  const lit = 0.08 * quiet + 0.2 * bands.level;
   for (const p of pens) {
     const sway = Math.sin(t * 0.4 + p.ph) * p.h * 0.15;
     ctx.strokeStyle = 'rgba(18,38,46,0.55)';
@@ -1024,6 +1219,7 @@ function frame(now: number): void {
   updateAnglers(dt);
   updateFrill(dt);
 
+  updateOrns(time, dt);
   drawSnow(dt);
   drawPens(time);
   drawAngler(anglers[1]!, time, 0.45);
@@ -1048,6 +1244,7 @@ function frame(now: number): void {
     ctx.fillStyle = vignette;
     ctx.fillRect(0, 0, W, H);
   }
+  drawOrns(time);
 
   requestAnimationFrame(frame);
 }
